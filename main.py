@@ -1783,6 +1783,8 @@ class GameCompanionPlugin(Star):
         self._companion_invite_api: Any | None = None
         self._companion_invite_unsupported_api: Any | None = None
         self._next_companion_registration_at = 0.0
+        self._mobile_game_api = None
+        self._next_mobile_game_registration_at = 0.0
         self._settings_lock = asyncio.Lock()
         self.extension_api = GameCompanionExtensionAPI(self)
         self._register_page_api()
@@ -2055,6 +2057,7 @@ class GameCompanionPlugin(Star):
         """Start only the in-memory watchdog; the port opens lazily on demand."""
         self._watchdog_task = asyncio.create_task(self._watchdog())
         self._register_companion_invite_ability()
+        self._register_mobile_game_provider()
         logger.info(
             "[GameCompanion] 游戏伴侣已加载；房间服务将在首次创建房间时按需启动"
         )
@@ -2063,6 +2066,7 @@ class GameCompanionPlugin(Star):
         """Invalidate every room and stop only plugin-owned resources."""
         _PASSIVE_CHAT_GAME_PLUGINS.discard(self)
         self._unregister_companion_invite_ability()
+        self._unregister_mobile_game_provider()
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
             await asyncio.gather(self._watchdog_task, return_exceptions=True)
@@ -11984,6 +11988,50 @@ class GameCompanionPlugin(Star):
             lines.append(f"{role}：{content}")
         return "\n".join(lines)[:600]
 
+    def _register_mobile_game_provider(self) -> bool:
+        """Register as CEP mobile game provider so companion gateway lists games.
+
+        Local patch (2026-12-15): upstream game plugin exposes
+        mobile_status/mobile_create_room but never registers; without this
+        the phone companion game page shows no games. Silently skip when
+        private_companion is absent or too old.
+        """
+        now = time.monotonic()
+        if now < self._next_mobile_game_registration_at:
+            return bool(self._mobile_game_api)
+        self._next_mobile_game_registration_at = now + 15
+        api = self._private_companion_api()
+        if api is None:
+            self._mobile_game_api = None
+            return False
+        if api is self._mobile_game_api:
+            return True
+        registrar = getattr(api, "register_mobile_game_provider", None)
+        if not callable(registrar):
+            return False
+        if self._mobile_game_api is not None:
+            self._unregister_mobile_game_provider()
+        try:
+            registrar(PLUGIN_NAME, self)
+        except Exception as exc:
+            logger.debug("[GameCompanion] 注册移动游戏 provider 失败: %s", exc)
+            return False
+        self._mobile_game_api = api
+        logger.info("[GameCompanion] 已向陪伴插件注册移动游戏 provider")
+        return True
+
+    def _unregister_mobile_game_provider(self) -> None:
+        api = self._mobile_game_api
+        self._mobile_game_api = None
+        if api is None:
+            return
+        unregister = getattr(api, "unregister_mobile_game_provider", None)
+        if callable(unregister):
+            try:
+                unregister(PLUGIN_NAME)
+            except Exception as exc:
+                logger.debug("[GameCompanion] 注销移动游戏 provider 失败: %s", exc)
+
     def _register_companion_invite_ability(self) -> bool:
         if not self.companion_invites_enabled:
             return False
@@ -12169,6 +12217,7 @@ class GameCompanionPlugin(Star):
                 self._prune_expired_private_results()
                 self._schedule_tunnel_recovery()
                 self._register_companion_invite_ability()
+                self._register_mobile_game_provider()
         except asyncio.CancelledError:
             raise
 

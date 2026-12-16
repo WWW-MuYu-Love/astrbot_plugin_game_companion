@@ -67,21 +67,55 @@ class QuickTunnel:
         candidate = Path(self.configured_path).expanduser()
         return candidate.resolve() if candidate.is_file() else None
 
+
+    # --- Local patch (2026-12-16): architecture-adaptive binary selection.
+    # Migrated data dirs may hold an arm64 binary on an x86_64 host (or the
+    # reverse). Prefer an arch-suffixed binary matching platform.machine(),
+    # fall back to the legacy unsuffixed path only when its ELF machine
+    # matches; non-ELF files keep legacy behaviour.
+    @staticmethod
+    def _arch_key() -> str:
+        machine = platform.machine().lower()
+        if machine in {"x86_64", "amd64"}:
+            return "x86_64"
+        if machine in {"aarch64", "arm64"}:
+            return "arm64"
+        return machine
+
+    @classmethod
+    def _elf_matches_arch(cls, path: Path) -> bool:
+        try:
+            with path.open("rb") as stream:
+                header = stream.read(20)
+        except OSError:
+            return False
+        if len(header) < 20 or header[:4] != b"\x7fELF":
+            return True  # script / non-ELF: legacy behaviour
+        e_machine = int.from_bytes(header[18:20], "little")
+        expected = {"x86_64": 62, "arm64": 183}.get(cls._arch_key())
+        return expected is None or e_machine == expected
+
     def binary_path(self) -> Path | None:
         """Find cloudflared without downloading or modifying the host."""
         configured = self._configured_candidate()
-        if configured:
+        if configured and self._elf_matches_arch(configured):
             return configured
         command = shutil.which("cloudflared")
-        if command:
+        if command and self._elf_matches_arch(Path(command)):
             return Path(command).resolve()
+        arch = self._arch_key()
         names = (
-            ("cloudflared.exe", "cloudflared") if os.name == "nt" else ("cloudflared",)
+            (f"cloudflared-{arch}.exe", "cloudflared.exe", "cloudflared")
+            if os.name == "nt"
+            else (f"cloudflared-{arch}", "cloudflared")
         )
-        for root in self.search_paths:
+        roots = list(self.search_paths)
+        if self.download_dir:
+            roots.insert(0, self.download_dir)
+        for root in roots:
             for name in names:
                 candidate = root / name
-                if candidate.is_file():
+                if candidate.is_file() and self._elf_matches_arch(candidate):
                     return candidate.resolve()
         return None
 
@@ -137,7 +171,11 @@ class QuickTunnel:
             if not url or not name:
                 raise RuntimeError("cloudflared 发行资产信息不完整")
             self.download_dir.mkdir(parents=True, exist_ok=True)
-            binary_name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
+            binary_name = (
+                f"cloudflared-{self._arch_key()}.exe"
+                if os.name == "nt"
+                else f"cloudflared-{self._arch_key()}"
+            )
             with tempfile.TemporaryDirectory(
                 prefix="cloudflared-install-", dir=self.download_dir.parent
             ) as temporary:

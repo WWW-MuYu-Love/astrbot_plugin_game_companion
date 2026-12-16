@@ -92,14 +92,47 @@ class PikafishService:
     def running(self) -> bool:
         return bool(self._process and self._process.returncode is None)
 
+
+    # --- Local patch (2026-12-16): architecture-adaptive binary selection.
+    # Migrated data dirs may hold an arm64 binary on an x86_64 host (or the
+    # reverse). Prefer an arch-suffixed binary matching platform.machine(),
+    # fall back to the legacy unsuffixed path only when its ELF machine
+    # matches; non-ELF files keep legacy behaviour.
+    @staticmethod
+    def _arch_key() -> str:
+        machine = platform.machine().lower()
+        if machine in {"x86_64", "amd64"}:
+            return "x86_64"
+        if machine in {"aarch64", "arm64"}:
+            return "arm64"
+        return machine
+
+    @classmethod
+    def _elf_matches_arch(cls, path: Path) -> bool:
+        try:
+            with path.open("rb") as stream:
+                header = stream.read(20)
+        except OSError:
+            return False
+        if len(header) < 20 or header[:4] != b"\x7fELF":
+            return True  # script / non-ELF: legacy behaviour
+        e_machine = int.from_bytes(header[18:20], "little")
+        expected = {"x86_64": 62, "arm64": 183}.get(cls._arch_key())
+        return expected is None or e_machine == expected
+
     def binary_path(self) -> Path | None:
         if self.configured_path:
             configured = Path(self.configured_path).expanduser()
-            if configured.is_file():
+            if configured.is_file() and self._elf_matches_arch(configured):
                 return configured.resolve()
+        arch_candidate = self.install_root / f"pikafish-{self._arch_key()}"
+        if arch_candidate.is_file() and self._elf_matches_arch(arch_candidate):
+            return arch_candidate.resolve()
         metadata = self._install_metadata()
         candidate = self.install_root / str(metadata.get("binary") or "")
-        return candidate.resolve() if candidate.is_file() else None
+        if candidate.is_file() and self._elf_matches_arch(candidate):
+            return candidate.resolve()
+        return None
 
     def status(self) -> dict[str, object]:
         binary = self.binary_path()
