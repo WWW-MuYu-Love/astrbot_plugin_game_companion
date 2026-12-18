@@ -2058,9 +2058,11 @@ class GameCompanionPlugin(Star):
         self._watchdog_task = asyncio.create_task(self._watchdog())
         self._register_companion_invite_ability()
         self._register_mobile_game_provider()
-        logger.info(
-            "[GameCompanion] 游戏伴侣已加载；房间服务将在首次创建房间时按需启动"
-        )
+        try:
+            await self.room_server.start()
+            logger.info("[GameCompanion] 房间服务已启动")
+        except Exception:
+            logger.exception("[GameCompanion] 房间服务启动失败，将在首次创建房间时重试")
 
     async def terminate(self) -> None:
         """Invalidate every room and stop only plugin-owned resources."""
@@ -15753,8 +15755,9 @@ class GameCompanionPlugin(Star):
     @staticmethod
     def _abandon_requested(message: str, tool_value: bool = False) -> bool:
         """Recognize explicit player confirmation to abandon an active round when switching."""
-        if tool_value:
-            return True
+        # local patch: model tool flag alone must not create admin/review room;
+        # only explicit user wording below counts.
+        _ = tool_value
         normalized = re.sub(r"[\s，。！!？?、]", "", str(message or "").lower())
         return any(
             phrase in normalized
